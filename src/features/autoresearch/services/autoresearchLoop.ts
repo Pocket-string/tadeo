@@ -1,6 +1,6 @@
 import type { StrategyParameters } from '@/types/database'
 import type { OHLCVCandle } from '@/features/market-data/types'
-import { simulateOnCandles } from '@/features/paper-trading/services/turboSimulator'
+import { evaluateRobust } from './robustEval'
 import { evaluatePair, aggregatePairResults } from './binaryEval'
 import { mutateSingle } from './singleMutator'
 import type {
@@ -167,8 +167,9 @@ async function evaluateAllPairs(
     const candles = candleMap[key]
     if (!candles || candles.length < 50) continue
 
-    const simResult = await simulateOnCandles(candles, params, capital, symbol, timeframe)
-    results.push(evaluatePair(simResult))
+    // Score on held-out data (OOS tail + walk-forward), not the in-sample fit.
+    const { oos, wfConsistency } = await evaluateRobust(candles, params, capital, symbol, timeframe)
+    results.push(evaluatePair(oos, wfConsistency))
   }
 
   return results
