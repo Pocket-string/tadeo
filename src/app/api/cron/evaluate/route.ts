@@ -39,6 +39,21 @@ export async function POST(req: NextRequest) {
   const supabase = getServiceClient()
   const results: EvalResult[] = []
 
+  // ─── Log Retention (Disk IO control) ──────────────────────────────────────
+  // Agent-log tables grew unbounded (paper_agent_log hit 500k+ rows) and drove
+  // Supabase Disk IO budget depletion. Keep only the last 14 days of decision
+  // logs; trades/sessions/candles are untouched. Runs every evaluate tick (~6h).
+  const LOG_RETENTION_DAYS = 14
+  const retentionCutoff = new Date(Date.now() - LOG_RETENTION_DAYS * 86_400_000).toISOString()
+  const retention: Record<string, number | string> = {}
+  for (const table of ['paper_agent_log', 'live_agent_log']) {
+    const { error, count } = await supabase
+      .from(table)
+      .delete({ count: 'estimated' })
+      .lt('created_at', retentionCutoff)
+    retention[table] = error ? `error: ${error.message}` : (count ?? 0)
+  }
+
   // Get all active sessions with 10+ trades
   const { data: sessions } = await supabase
     .from('paper_sessions')
@@ -47,7 +62,7 @@ export async function POST(req: NextRequest) {
     .gte('total_trades', 10)
 
   if (!sessions || sessions.length === 0) {
-    return NextResponse.json({ message: 'No sessions to evaluate', results: [] })
+    return NextResponse.json({ message: 'No sessions to evaluate', results: [], retention })
   }
 
   for (const session of sessions) {
@@ -294,6 +309,7 @@ export async function POST(req: NextRequest) {
     scale_proposed: results.filter(r => r.action === 'scale_proposed').length,
     healthy: results.filter(r => r.action === 'ok').length,
     results,
+    retention,
     timestamp: new Date().toISOString(),
   })
 }

@@ -534,10 +534,12 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Log all decisions but cap at 20 rows per tick to balance IO vs UI freshness
-  // Before: logged ALL events (~14K/day). Then: only actionable (panel went stale).
-  // Now: log up to 20 per tick (~20K inserts/day at 1 tick/min — 86% less than original ~100K)
+  // Log only actionable decisions (skip no_signal/hold/cooldown) to reduce Disk IO,
+  // mirroring live_agent_log. Capped at 20 rows/tick as a safety ceiling when many
+  // sessions run. The bulk of historical bloat came from logging every hold/no_signal.
+  const IO_HEAVY_EVENTS = new Set(['no_signal', 'hold', 'cooldown'])
   const logsToInsert = results
+    .filter(r => !IO_HEAVY_EVENTS.has(r.action))
     .slice(0, 20)
     .map(r => ({
       session_id: r.sessionId,
