@@ -68,3 +68,8 @@ supabase/.temp
 screenshots/
 test-results/
 .claude/settings.local.json
+
+# Playwright / auth artifacts (may contain session tokens — never commit)
+auth-state.json
+.playwright-mcp/
+*.png
