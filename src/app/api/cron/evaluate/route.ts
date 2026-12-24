@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
+import { runPromotionGate } from './promotion'
 
 function getServiceClient() {
   return createClient(
@@ -302,6 +303,10 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  // ─── Promotion Gate + Outer Karpathy Loop (PRP-011, APROBACION MANUAL) ──────
+  // Nunca abre sesiones live: solo propone. La live la crea la aprobacion humana.
+  const promotion = await runPromotionGate(supabase)
+
   return NextResponse.json({
     message: `Evaluated ${sessions.length} sessions`,
     retired: results.filter(r => r.action === 'retired').length,
@@ -310,6 +315,7 @@ export async function POST(req: NextRequest) {
     healthy: results.filter(r => r.action === 'ok').length,
     results,
     retention,
+    promotion,
     timestamp: new Date().toISOString(),
   })
 }

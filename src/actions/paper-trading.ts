@@ -1,12 +1,23 @@
 'use server'
 
 import { createClient } from '@/lib/supabase/server'
+import { createClient as createServiceClient } from '@supabase/supabase-js'
 import { redirect } from 'next/navigation'
 import { startPaperSession, stopPaperSession, tickPaperSession } from '@/features/paper-trading/services/paperEngine'
 import { monitorSession } from '@/features/paper-trading/services/aiMonitor'
 import { getLivePrice } from '@/features/paper-trading/services/priceService'
+import { createPromotedLiveSession } from '@/features/live-trading/services/liveSessionCreator'
 import type { PaperSession, PaperTrade, PaperDashboardData } from '@/features/paper-trading/types'
 import type { MonitorReport } from '@/features/paper-trading/services/aiMonitor'
+
+/** Service-role client para operaciones que cruzan RLS (crear live, auditar). */
+function getServiceClient() {
+  return createServiceClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!,
+    { auth: { autoRefreshToken: false, persistSession: false } }
+  )
+}
 
 export async function startSession(input: {
   strategyId: string
@@ -150,6 +161,50 @@ export async function respondToProposal(
     .eq('id', proposalId)
     .eq('user_id', user.id)
     .single()
+
+  // APROBACION MANUAL de promote_to_live: crear la sesion live PRIMERO; solo si
+  // tiene exito se marca la propuesta como aprobada. Si falla (p.ej. sin keys de
+  // Binance), el error se propaga y la propuesta queda 'pending'.
+  if (response === 'approved' && proposal?.proposal_type === 'promote_to_live') {
+    const v = proposal.proposed_value as {
+      strategy_id: string; symbol: string; timeframe: string
+      pipeline_run_id: string | null; wf_consistency?: number; gate_results?: unknown
+      gates_passed?: number
+    }
+    const service = getServiceClient()
+    const { sessionId, capital } = await createPromotedLiveSession({
+      supabase: service,
+      userId: user.id,
+      strategyId: v.strategy_id,
+      symbol: v.symbol,
+      timeframe: v.timeframe,
+      pipelineRunId: v.pipeline_run_id,
+      walkForwardConsistency: Number(v.wf_consistency ?? 0),
+    })
+
+    await supabase
+      .from('paper_session_proposals')
+      .update({ status: response, responded_at: new Date().toISOString() })
+      .eq('id', proposalId)
+      .eq('user_id', user.id)
+
+    await service.from('promotion_events').insert({
+      pipeline_run_id: v.pipeline_run_id,
+      paper_session_id: proposal.session_id,
+      live_session_id: sessionId,
+      proposal_id: proposalId,
+      decision: 'promoted',
+      gates_passed: Number(v.gates_passed ?? 7),
+      gates_total: 7,
+      gate_results: v.gate_results ?? {},
+      capital_allocated: capital,
+    })
+
+    if (v.pipeline_run_id) {
+      await service.from('pipeline_runs').update({ status: 'promoted' }).eq('id', v.pipeline_run_id)
+    }
+    return
+  }
 
   await supabase
     .from('paper_session_proposals')
