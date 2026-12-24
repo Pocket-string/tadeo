@@ -108,3 +108,98 @@ export interface AutoresearchRun {
   status: 'running' | 'completed' | 'stopped'
   history: IterationResult[]
 }
+
+// ─── Pipeline (PRP-010: autoresearch -> validacion -> deploy a paper) ─────────
+
+export interface PipelineConfig {
+  userId: string
+  pairs: { symbol: string; timeframe: Timeframe }[]
+  /** Max iteraciones del loop Karpathy (default 40, seguro para maxDuration) */
+  iterations: number
+  /** Capital simulado por par (default 100) */
+  capitalPerPair: number
+  /** Meses de historico a cargar (default 6) */
+  monthsBack: number
+  trigger: 'weekly_cron' | 'manual'
+}
+
+/** Semaforo derivado de robustEval (robustEval no devuelve semaforo propio) */
+export type DerivedSemaphore = 'green' | 'yellow' | 'red'
+
+export interface ValidationResult {
+  perPair: {
+    symbol: string
+    timeframe: string
+    oosSemaphore: DerivedSemaphore
+    oosWinRate: number
+    oosNetPnlPct: number
+    oosMaxDrawdown: number
+    walkForwardConsistency: number // 0-1
+    passed: boolean
+  }[]
+  /** Promedio de wfConsistency entre pares validados */
+  overallConsistency: number
+  /** Peor semaforo entre pares */
+  overallSemaphore: DerivedSemaphore
+}
+
+export interface PipelineResult {
+  pipelineRunId: string
+  status: 'deployed' | 'rejected' | 'failed'
+  autoresearch: {
+    baselineScore: number
+    finalScore: number
+    iterationsTotal: number
+    iterationsKept: number
+  }
+  validation: ValidationResult | null
+  deployment: { strategyId: string; sessionIds: string[] } | null
+  rejectionReason: string | null
+  durationMs: number
+}
+
+// ─── Promotion gate (PRP-011: paper -> live, APROBACION MANUAL) ───────────────
+
+export interface HolyGrailProgress {
+  wrAbove55: boolean      // WR > 55%
+  sharpeAbove1_5: boolean // Sharpe > 1.5
+  ddBelow15: boolean      // max DD < 15%
+  pfAbove1_5: boolean     // Profit Factor > 1.5
+  wfAbove60: boolean      // walk-forward consistency > 60%
+  feeBelow10: boolean     // fee/reward < 10%
+  score: number           // 0-6
+  isHolyGrail: boolean    // los 6 cumplidos
+}
+
+export interface PromotionGateResult {
+  /**
+   * APROBACION MANUAL: el cron solo PROPONE, nunca abre sesiones live.
+   * 'propose_high' = 7/7 gates, 'propose_normal' = 5-6/7, 'reject' = <5/7.
+   */
+  decision: 'propose_high' | 'propose_normal' | 'reject'
+  gatesPassed: number
+  gatesTotal: 7
+  gates: {
+    profitable: boolean           // net_pnl > 0
+    wrStable: boolean             // |paper_wr - predicted_wr| <= 0.10
+    ddControlled: boolean         // max_dd < 0.15
+    sufficientTrades: boolean     // total_trades >= 10
+    noPairDegradation: boolean    // net_pnl_pct > -5%
+    backtestRealityCheck: boolean // paper_wr dentro de 20% del backtest_wr
+    feeRatioHealthy: boolean      // fee/reward estimado < 10%
+  }
+  reason: string
+  holyGrailProgress: HolyGrailProgress
+}
+
+// ─── Outer Karpathy Loop (PRP-011: feedback live -> siguiente ciclo) ──────────
+
+export interface KarpathyDecision {
+  decision: 'keep' | 'mutate' | 'discard' | 'promote'
+  reason: string
+  mutation?: {
+    type: 'timeframe_shift' | 'param_mutation' | 'signal_reweight' | 'capital_adjust'
+    details: Record<string, unknown>
+  }
+  holyGrailProgress: HolyGrailProgress
+}
