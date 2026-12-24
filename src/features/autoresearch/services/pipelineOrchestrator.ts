@@ -14,17 +14,17 @@ import type {
   IterationResult,
 } from '../types'
 
-// ─── Pipeline Orchestrator (PRP-010 Fase B) ─────────────────────────────────
-// Encadena: autoresearch loop -> validacion robusta (OOS + walk-forward) -> gates
-// -> auto-deploy a PAPER. Sin fs (el IterationLogger usa fs y NO se importa aqui;
-// en server se usa console.log). Pensado para correr dentro de maxDuration=300.
+// ─── Pipeline Orchestrator (PRP-010 Fase B) — LOOP POR-PAR ───────────────────
+// Cada par se optimiza y valida de forma INDEPENDIENTE (como el flujo CLI que
+// logro 5/5), en vez de un unico loop con score = minimo global (el eslabon mas
+// debil hacia imposible desplegar con 10 pares). Se despliega cada par que pase
+// su propio gate; cada par desplegado obtiene su propia strategy.
+// Sin fs (el IterationLogger usa fs y NO se importa aqui).
 
-const SOFT_DEADLINE_MS = 280_000 // corta el loop antes del limite del endpoint
-const MIN_SCORE = 3              // Gate 1: score minimo del loop (anti-overfit)
-const MIN_PASSING_PAIRS = 3      // Gate 2: pares validados minimos (arranque en frio)
-const MIN_WF_CONSISTENCY = 0.6   // Gate 2: consistencia walk-forward promedio
+const SOFT_DEADLINE_MS = 280_000 // corta antes del limite del endpoint
+const MIN_SCORE = 3              // Gate por-par: score minimo del loop (anti-overfit)
+const MIN_WF_CONSISTENCY = 0.6   // validacion walk-forward por par
 
-/** Deriva un semaforo a partir del resultado de robustEval (que no trae semaforo). */
 function deriveSemaphore(netPnlPct: number, wfConsistency: number, maxDrawdown: number): DerivedSemaphore {
   if (netPnlPct <= 0 || wfConsistency < 0.5) return 'red'
   if (wfConsistency < 0.6 || maxDrawdown >= 0.15) return 'yellow'
@@ -32,6 +32,7 @@ function deriveSemaphore(netPnlPct: number, wfConsistency: number, maxDrawdown: 
 }
 
 function worstSemaphore(list: DerivedSemaphore[]): DerivedSemaphore {
+  if (!list.length) return 'red'
   if (list.includes('red')) return 'red'
   if (list.includes('yellow')) return 'yellow'
   return 'green'
@@ -94,13 +95,40 @@ async function readPreviousFeedback(
   return { excludedPairs, forced4h, seedParams }
 }
 
+/** Optimiza un solo par con el loop Karpathy y devuelve su mejor resultado. */
+async function optimizePair(
+  pair: { symbol: string; timeframe: Timeframe },
+  candles: OHLCVCandle[],
+  baseParams: StrategyParameters,
+  config: PipelineConfig,
+): Promise<{ bestParams: StrategyParameters; bestScore: number; baselineScore: number; iters: number; kept: number }> {
+  const key = `${pair.symbol}:${pair.timeframe}`
+  const history: IterationResult[] = []
+  const loop = runAutoresearchLoop({
+    pairs: [pair],
+    baseParams,
+    maxIterations: config.iterations,
+    targetScore: 5,
+    capitalPerPair: config.capitalPerPair,
+    monthsBack: config.monthsBack,
+  }, { [key]: candles })
+  for await (const it of loop) history.push(it)
+
+  const { bestParams, bestScore, keptIterations } = getBestFromHistory(history)
+  return {
+    bestParams, bestScore,
+    baselineScore: history[0]?.score ?? 0,
+    iters: Math.max(0, history.length - 1),
+    kept: Math.max(0, keptIterations.length - 1),
+  }
+}
+
 export async function runPipeline(
   config: PipelineConfig,
   supabase: SupabaseClient,
 ): Promise<PipelineResult> {
   const startedAt = performance.now()
 
-  // 1. Crear fila pipeline_runs (status running)
   const { data: runRow, error: insertErr } = await supabase
     .from('pipeline_runs')
     .insert({
@@ -108,6 +136,7 @@ export async function runPipeline(
       trigger: config.trigger,
       status: 'running',
       autoresearch_config: {
+        mode: 'per_pair',
         iterations: config.iterations,
         capitalPerPair: config.capitalPerPair,
         monthsBack: config.monthsBack,
@@ -137,7 +166,7 @@ export async function runPipeline(
   }
 
   try {
-    // 2. Seeding de feedback previo (dormido mientras no haya live)
+    // Seeding de feedback previo (dormido mientras no haya live)
     const { excludedPairs, forced4h, seedParams } = await readPreviousFeedback(supabase, config.userId)
     let pairs = config.pairs.filter(p => !excludedPairs.includes(p.symbol))
     if (forced4h.length) {
@@ -148,64 +177,55 @@ export async function runPipeline(
       signal_systems: FULL_SIGNAL_CONFIG.map(s => ({ ...s })),
     }
 
-    // 3. Cargar candles
     const candleMap = await loadCandles(supabase, pairs, config.monthsBack)
     const activePairs = pairs.filter(p => candleMap[`${p.symbol}:${p.timeframe}`])
     if (activePairs.length === 0) return fail('Sin candles suficientes para ningun par')
 
-    // 4. Loop Karpathy (con corte por deadline)
-    const history: IterationResult[] = []
-    const loop = runAutoresearchLoop({
-      pairs: activePairs,
-      baseParams,
-      maxIterations: config.iterations,
-      targetScore: 5,
-      capitalPerPair: config.capitalPerPair,
-      monthsBack: config.monthsBack,
-    }, candleMap)
+    // Sesiones activas (dedup)
+    const { data: activeSessions } = await supabase
+      .from('paper_sessions')
+      .select('symbol, timeframe')
+      .eq('user_id', config.userId)
+      .eq('status', 'active')
+    const activeSet = new Set((activeSessions ?? []).map(s => `${s.symbol}:${s.timeframe}`))
 
-    for await (const it of loop) {
-      history.push(it)
+    const perPair: ValidationResult['perPair'] = []
+    const deployedStrategyIds: string[] = []
+    const deployedSessionIds: string[] = []
+    const dateStr = new Date().toISOString().slice(0, 10)
+    let maxBaseline = 0
+    let maxFinal = 0
+    let totalIters = 0
+    let totalKept = 0
+
+    // ── Loop POR-PAR ──
+    for (const pair of activePairs) {
       if (performance.now() - startedAt > SOFT_DEADLINE_MS) {
-        console.warn('[pipeline] deadline alcanzado, cortando loop con best-so-far')
+        console.warn('[pipeline] deadline alcanzado, cortando pares restantes')
         break
       }
-    }
+      const key = `${pair.symbol}:${pair.timeframe}`
+      const candles = candleMap[key]
 
-    const baselineScore = history[0]?.score ?? 0
-    const { bestParams, bestScore, keptIterations } = getBestFromHistory(history)
+      const opt = await optimizePair(pair, candles, baseParams, config)
+      maxBaseline = Math.max(maxBaseline, opt.baselineScore)
+      maxFinal = Math.max(maxFinal, opt.bestScore)
+      totalIters += opt.iters
+      totalKept += opt.kept
 
-    // 5. Gate 1: score minimo
-    if (bestScore < MIN_SCORE) {
-      await supabase.from('pipeline_runs').update({
-        status: 'rejected',
-        rejection_reason: `Score ${bestScore}/5 < ${MIN_SCORE} (riesgo de overfit)`,
-        baseline_score: baselineScore, final_score: bestScore,
-        iterations_total: Math.max(0, history.length - 1), iterations_kept: Math.max(0, keptIterations.length - 1),
-        best_params: bestParams,
-        completed_at: new Date().toISOString(),
-        duration_ms: Math.round(performance.now() - startedAt),
-      }).eq('id', pipelineRunId)
-      return {
-        pipelineRunId, status: 'rejected',
-        autoresearch: { baselineScore, finalScore: bestScore, iterationsTotal: Math.max(0, history.length - 1), iterationsKept: Math.max(0, keptIterations.length - 1) },
-        validation: null, deployment: null,
-        rejectionReason: `Score ${bestScore}/5 < ${MIN_SCORE}`,
-        durationMs: Math.round(performance.now() - startedAt),
-      }
-    }
-
-    // 6. Validacion por par con el MISMO motor que paper/live (robustEval)
-    const perPair: ValidationResult['perPair'] = []
-    for (const { symbol, timeframe } of activePairs) {
-      const candles = candleMap[`${symbol}:${timeframe}`]
-      if (!candles) continue
-      const { oos, wfConsistency } = await evaluateRobust(candles, bestParams, config.capitalPerPair, symbol, timeframe)
+      // Validacion robusta del par con SUS mejores params
+      const { oos, wfConsistency } = await evaluateRobust(candles, opt.bestParams, config.capitalPerPair, pair.symbol, pair.timeframe)
       const m = oos.metrics
       const semaphore = deriveSemaphore(m.netPnlPct, wfConsistency, m.maxDrawdown)
-      const passed = m.netPnlPct > 0 && semaphore !== 'red' && wfConsistency >= MIN_WF_CONSISTENCY
+      const passed =
+        opt.bestScore >= MIN_SCORE &&
+        m.netPnlPct > 0 &&
+        semaphore !== 'red' &&
+        wfConsistency >= MIN_WF_CONSISTENCY
+
       perPair.push({
-        symbol, timeframe,
+        symbol: pair.symbol,
+        timeframe: pair.timeframe,
         oosSemaphore: semaphore,
         oosWinRate: m.winRate,
         oosNetPnlPct: m.netPnlPct,
@@ -213,9 +233,45 @@ export async function runPipeline(
         walkForwardConsistency: wfConsistency,
         passed,
       })
+
+      // Deploy del par (su propia strategy), si pasa y no hay sesion activa
+      if (passed && !activeSet.has(key)) {
+        const stratName = `Pipeline-${dateStr}-${pair.symbol} (Score:${opt.bestScore}/5, WF:${Math.round(wfConsistency * 100)}%)`
+        const { data: strategy } = await supabase
+          .from('strategies')
+          .insert({
+            user_id: config.userId,
+            name: stratName,
+            description: `Auto-pipeline por-par. OOS WR ${(m.winRate * 100).toFixed(0)}%, walk-forward ${(wfConsistency * 100).toFixed(0)}%. Score ${opt.bestScore}/5.`,
+            status: 'validated',
+            parameters: opt.bestParams,
+          })
+          .select('id')
+          .single()
+        if (strategy) {
+          const riskTier = PAIR_CONFIG[pair.symbol as TradingPair]?.riskTier ?? 'conservative'
+          const { data: session } = await supabase
+            .from('paper_sessions')
+            .insert({
+              user_id: config.userId,
+              strategy_id: strategy.id,
+              symbol: pair.symbol,
+              timeframe: pair.timeframe,
+              initial_capital: 100,
+              current_capital: 100,
+              risk_tier: riskTier,
+              metadata: { source: 'pipeline', pipeline_run_id: pipelineRunId },
+            })
+            .select('id')
+            .single()
+          if (session) {
+            deployedStrategyIds.push(strategy.id)
+            deployedSessionIds.push(session.id)
+          }
+        }
+      }
     }
 
-    const passedPairs = perPair.filter(p => p.passed)
     const overallConsistency = perPair.length
       ? perPair.reduce((s, p) => s + p.walkForwardConsistency, 0) / perPair.length
       : 0
@@ -225,95 +281,37 @@ export async function runPipeline(
       overallSemaphore: worstSemaphore(perPair.map(p => p.oosSemaphore)),
     }
 
-    // 7. Gate 2: validacion global
-    if (passedPairs.length < MIN_PASSING_PAIRS || overallConsistency < MIN_WF_CONSISTENCY) {
-      const reason = `Validacion insuficiente: ${passedPairs.length}/${MIN_PASSING_PAIRS} pares, WF ${(overallConsistency * 100).toFixed(0)}%`
-      await supabase.from('pipeline_runs').update({
-        status: 'rejected', rejection_reason: reason,
-        baseline_score: baselineScore, final_score: bestScore,
-        iterations_total: Math.max(0, history.length - 1), iterations_kept: Math.max(0, keptIterations.length - 1),
-        best_params: bestParams, validation_result: validation,
-        walk_forward_consistency: Number(overallConsistency.toFixed(2)),
-        oos_semaphore: validation.overallSemaphore,
-        completed_at: new Date().toISOString(),
-        duration_ms: Math.round(performance.now() - startedAt),
-      }).eq('id', pipelineRunId)
-      return {
-        pipelineRunId, status: 'rejected',
-        autoresearch: { baselineScore, finalScore: bestScore, iterationsTotal: Math.max(0, history.length - 1), iterationsKept: Math.max(0, keptIterations.length - 1) },
-        validation, deployment: null, rejectionReason: reason,
-        durationMs: Math.round(performance.now() - startedAt),
-      }
-    }
+    const deployed = deployedSessionIds.length > 0
+    const status = deployed ? 'deployed' : 'rejected'
+    const passedCount = perPair.filter(p => p.passed).length
+    const rejectionReason = deployed
+      ? null
+      : `Ningun par desplegado: ${passedCount} pasaron el gate (score>=${MIN_SCORE} + OOS/WF), 0 sesiones creadas`
 
-    // 8. Deploy a paper (patron discover): 1 strategy + N paper_sessions
-    const dateStr = new Date().toISOString().slice(0, 10)
-    const stratName = `Pipeline-${dateStr} (Score:${bestScore}/5, WF:${Math.round(overallConsistency * 100)}%)`
-    const { data: strategy, error: stratErr } = await supabase
-      .from('strategies')
-      .insert({
-        user_id: config.userId,
-        name: stratName,
-        description: `Auto-pipeline. ${passedPairs.length} pares validados (OOS + walk-forward). Score ${bestScore}/5.`,
-        status: 'validated',
-        parameters: bestParams,
-      })
-      .select('id')
-      .single()
-
-    if (stratErr || !strategy) return fail(`No se pudo crear strategy: ${stratErr?.message ?? 'desconocido'}`)
-
-    // Dedup: no crear sesion si el par ya tiene una activa
-    const { data: activeSessions } = await supabase
-      .from('paper_sessions')
-      .select('symbol, timeframe')
-      .eq('user_id', config.userId)
-      .eq('status', 'active')
-    const activeSet = new Set((activeSessions ?? []).map(s => `${s.symbol}:${s.timeframe}`))
-
-    const sessionIds: string[] = []
-    for (const p of passedPairs) {
-      if (activeSet.has(`${p.symbol}:${p.timeframe}`)) continue
-      const riskTier = PAIR_CONFIG[p.symbol as TradingPair]?.riskTier ?? 'conservative'
-      const { data: session } = await supabase
-        .from('paper_sessions')
-        .insert({
-          user_id: config.userId,
-          strategy_id: strategy.id,
-          symbol: p.symbol,
-          timeframe: p.timeframe,
-          initial_capital: 100,
-          current_capital: 100,
-          risk_tier: riskTier,
-          metadata: { source: 'pipeline', pipeline_run_id: pipelineRunId },
-        })
-        .select('id')
-        .single()
-      if (session) sessionIds.push(session.id)
-    }
-
-    // 9. Cerrar pipeline_run como deployed
     await supabase.from('pipeline_runs').update({
-      status: 'deployed',
-      baseline_score: baselineScore, final_score: bestScore,
-      iterations_total: Math.max(0, history.length - 1), iterations_kept: Math.max(0, keptIterations.length - 1),
-      best_params: bestParams,
-      best_signal_config: bestParams.signal_systems ?? null,
+      status,
+      baseline_score: maxBaseline,
+      final_score: maxFinal,
+      iterations_total: totalIters,
+      iterations_kept: totalKept,
+      best_params: null, // los params viven por-strategy (una por par)
       validation_result: validation,
       walk_forward_consistency: Number(overallConsistency.toFixed(2)),
       oos_semaphore: validation.overallSemaphore,
-      deployed_strategy_id: strategy.id,
-      deployed_session_ids: sessionIds,
+      deployed_strategy_id: deployedStrategyIds[0] ?? null,
+      deployed_session_ids: deployedSessionIds,
+      rejection_reason: rejectionReason,
       completed_at: new Date().toISOString(),
       duration_ms: Math.round(performance.now() - startedAt),
     }).eq('id', pipelineRunId)
 
     return {
-      pipelineRunId, status: 'deployed',
-      autoresearch: { baselineScore, finalScore: bestScore, iterationsTotal: Math.max(0, history.length - 1), iterationsKept: Math.max(0, keptIterations.length - 1) },
+      pipelineRunId,
+      status,
+      autoresearch: { baselineScore: maxBaseline, finalScore: maxFinal, iterationsTotal: totalIters, iterationsKept: totalKept },
       validation,
-      deployment: { strategyId: strategy.id, sessionIds },
-      rejectionReason: null,
+      deployment: deployed ? { strategyIds: deployedStrategyIds, sessionIds: deployedSessionIds } : null,
+      rejectionReason,
       durationMs: Math.round(performance.now() - startedAt),
     }
   } catch (err) {

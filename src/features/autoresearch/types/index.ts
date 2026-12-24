@@ -153,7 +153,8 @@ export interface PipelineResult {
     iterationsKept: number
   }
   validation: ValidationResult | null
-  deployment: { strategyId: string; sessionIds: string[] } | null
+  /** Una strategy por par desplegado (loop por-par). */
+  deployment: { strategyIds: string[]; sessionIds: string[] } | null
   rejectionReason: string | null
   durationMs: number
 }
