@@ -72,6 +72,8 @@ export async function POST(req: NextRequest) {
 
   const supabase = getServiceClient()
   const results: TickResult[] = []
+  // Single timestamp for the whole invocation (candle-boundary gating below)
+  const tickNow = new Date()
 
   // Get all active paper sessions with their strategy parameters
   const { data: sessions, error: sessErr } = await supabase
@@ -405,6 +407,26 @@ export async function POST(req: NextRequest) {
           riskTier,
           action: 'hold',
           reason: `Position open: ${trade.type} @ ${trade.entry_price}`,
+          price,
+        })
+        continue
+      }
+
+      // ── Candle-boundary gate (Disk IO) ────────────────────────────────
+      // A new entry can only come from a newly CLOSED candle. Within a candle,
+      // price moves but no new closed candle exists, so re-reading ~500 candles
+      // every minute for a 1h/4h session is wasted Disk IO (and invites
+      // intra-candle noise). Only run the candle-reading signal check in the
+      // grace window right after a candle closes. Open-position SL/TP management
+      // above still runs every tick via the live price (cheap, no DB candles).
+      if (!isSignalCheckTick(session.timeframe as Timeframe, tickNow)) {
+        results.push({
+          sessionId: session.id,
+          symbol: session.symbol,
+          timeframe: session.timeframe,
+          riskTier,
+          action: 'no_signal',
+          reason: 'awaiting_candle_close',
           price,
         })
         continue
@@ -791,4 +813,27 @@ function getTimeframeMs(tf: Timeframe): number {
     '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000, '1w': 604_800_000,
   }
   return map[tf] ?? 0
+}
+
+/**
+ * True only in the short grace window right after a candle of `tf` closes.
+ * New entries derive from closed candles, so the expensive candle read + signal
+ * check should run ~once per candle, not every minute. The 1-3 min grace gives
+ * the ingest cron time to store the just-closed candle. Open-position management
+ * is NOT gated — it runs every tick via the live price.
+ */
+function isSignalCheckTick(tf: Timeframe, now: Date): boolean {
+  const m = now.getUTCMinutes()
+  const h = now.getUTCHours()
+  switch (tf) {
+    case '1m': return true
+    case '5m': return m % 5 <= 1          // first ~2 min of each 5m candle
+    case '15m': return m % 15 <= 2
+    case '30m': return m % 30 <= 2
+    case '1h': return m <= 2               // first ~3 min of each hour
+    case '4h': return h % 4 === 0 && m <= 3
+    case '1d': return h === 0 && m <= 3
+    case '1w': return now.getUTCDay() === 1 && h === 0 && m <= 3 // Monday 00:0x UTC
+    default: return true
+  }
 }
