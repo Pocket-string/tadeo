@@ -44,6 +44,8 @@ export function PaperTradingDashboard() {
   const [respondingProposal, setRespondingProposal] = useState<string | null>(null)
   const [attributionWindow, setAttributionWindow] = useState<15 | 30 | 50>(15)
   const [logSort, setLogSort] = useState<'recent' | 'best'>('recent')
+  // Cron health — same source as the sidebar (/api/paper-trading/system-status)
+  const [cronHealthy, setCronHealthy] = useState<boolean | null>(null)
 
   // New session form
   const [newStrategyId, setNewStrategyId] = useState('')
@@ -68,6 +70,11 @@ export function PaperTradingDashboard() {
     } finally {
       setLoading(false)
     }
+    // Cron health (non-blocking) — single source of truth shared with the sidebar
+    try {
+      const res = await fetch('/api/paper-trading/system-status', { cache: 'no-store' })
+      if (res.ok) setCronHealthy(Boolean((await res.json()).cronHealthy))
+    } catch { /* non-blocking */ }
   }, [newStrategyId])
 
   const loadDashboard = useCallback(async (sessionId: string, window = attributionWindow) => {
@@ -251,8 +258,10 @@ export function PaperTradingDashboard() {
           <div className="flex items-center gap-3">
             <h3 className="font-semibold text-neutral-800">🤖 Agente — Decisiones</h3>
             <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-              <span className="text-xs text-green-600 font-medium">Cron activo — cada 1 min</span>
+              <span className={`w-2 h-2 rounded-full ${cronHealthy === false ? 'bg-red-500' : 'bg-green-500 animate-pulse'}`} />
+              <span className={`text-xs font-medium ${cronHealthy === false ? 'text-red-600' : 'text-green-600'}`}>
+                {cronHealthy === false ? 'Cron inactivo' : 'Cron activo — cada 1 min'}
+              </span>
             </span>
           </div>
           <span className="text-xs text-neutral-400">Gestionado por servidor</span>

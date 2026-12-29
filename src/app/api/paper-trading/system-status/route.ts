@@ -19,8 +19,8 @@ export const dynamic = 'force-dynamic'
 export async function GET() {
   const supabase = getServiceClient()
 
-  // Check active sessions + last trade activity (not agent_log, which filters no_signal/hold)
-  const [{ count: activeSessions }, { data: lastTrade }, { data: lastLog }] = await Promise.all([
+  // Heartbeat = reliable "cron ran" signal; trade/log activity = for the "· hace Xm" label.
+  const [{ count: activeSessions }, { data: lastTrade }, { data: lastLog }, { data: heartbeat }] = await Promise.all([
     supabase
       .from('paper_sessions')
       .select('*', { count: 'exact', head: true })
@@ -37,9 +37,14 @@ export async function GET() {
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle(),
+    supabase
+      .from('cron_heartbeat')
+      .select('last_run_at')
+      .eq('service', 'paper_tick')
+      .maybeSingle(),
   ])
 
-  // Use the most recent activity from either trades or agent_log
+  // Use the most recent activity from either trades or agent_log (for display)
   const lastTradeTime = lastTrade?.entry_time ?? null
   const lastLogTime = lastLog?.created_at ?? null
   const latestActivity = [lastTradeTime, lastLogTime]
@@ -51,16 +56,24 @@ export async function GET() {
     ? Math.floor((Date.now() - new Date(latestActivity).getTime()) / 60000)
     : null
 
-  // Cron healthy if activity in last 10 min (agent_log now caps at 20 entries per tick)
-  const cronHealthy =
-    (activeSessions ?? 0) === 0 ||
-    minutesSinceLastActivity === null ||
-    minutesSinceLastActivity < 10
+  // Cron health from the heartbeat (tick runs every minute → <3 min = healthy).
+  // Fallback to the legacy activity heuristic only until the first heartbeat exists.
+  const minutesSinceHeartbeat = heartbeat?.last_run_at
+    ? Math.floor((Date.now() - new Date(heartbeat.last_run_at).getTime()) / 60000)
+    : null
+
+  const cronHealthy = minutesSinceHeartbeat !== null
+    ? minutesSinceHeartbeat < 3
+    : // legacy fallback (no heartbeat recorded yet)
+      (activeSessions ?? 0) === 0 ||
+      minutesSinceLastActivity === null ||
+      minutesSinceLastActivity < 10
 
   return NextResponse.json({
     activeSessions: activeSessions ?? 0,
     lastLogTime: latestActivity,
     minutesSinceLastLog: minutesSinceLastActivity,
+    minutesSinceHeartbeat,
     cronHealthy,
     timestamp: new Date().toISOString(),
   })

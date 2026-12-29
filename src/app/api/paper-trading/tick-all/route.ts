@@ -75,6 +75,14 @@ export async function POST(req: NextRequest) {
   // Single timestamp for the whole invocation (candle-boundary gating below)
   const tickNow = new Date()
 
+  // Cron heartbeat — reliable "the cron ran" signal for health checks, independent
+  // of trading activity (which can be quiet for hours on 4h timeframes, and even
+  // more so now that signal checks are gated to candle closes). Fire-and-forget.
+  void supabase.from('cron_heartbeat').upsert(
+    { service: 'paper_tick', last_run_at: tickNow.toISOString(), updated_at: tickNow.toISOString() },
+    { onConflict: 'service' },
+  ).then(({ error }) => { if (error) console.error('heartbeat upsert failed:', error.message) })
+
   // Get all active paper sessions with their strategy parameters
   const { data: sessions, error: sessErr } = await supabase
     .from('paper_sessions')
